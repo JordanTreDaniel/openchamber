@@ -79,7 +79,7 @@ describe('getVisibleContextRailSurfaces', () => {
       railOrder: ['notes', 'git', 'editor', 'pr', 'terminal', 'context'],
     });
     expect(surfaces.map((surface) => surface.id)).toEqual([
-      'notes',
+      'notes', 'voice',
       'git', 'pr', 'walkthrough',
       'editor', 'terminal', 'browser',
       'context',

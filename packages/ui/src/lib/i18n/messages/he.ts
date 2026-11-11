@@ -10,6 +10,7 @@ import { linearPanelI18n } from './linear-panel.i18n';
 import { routingI18n } from './routing.i18n';
 import { pluginPanelI18n } from './plugin-panel.i18n';
 import { surfacePanelI18n } from './surface-panel.i18n';
+import { liveVoiceI18n } from './live-voice.i18n';
 import { fileArtifactsI18n } from './file-artifacts.i18n';
 import { imageViewerI18n } from './image-viewer.i18n';
 import { fileContentSearchI18n } from './file-content-search.i18n';
@@ -4117,6 +4118,7 @@ export const dict = {
   ...routingI18n.he,
   ...pluginPanelI18n.he,
   ...surfacePanelI18n.he,
+  ...liveVoiceI18n['he'],
   ...fileArtifactsI18n.he,
   ...imageViewerI18n.he,
   ...fileContentSearchI18n.he,
