@@ -10,6 +10,7 @@ import { linearPanelI18n } from './linear-panel.i18n';
 import { routingI18n } from './routing.i18n';
 import { pluginPanelI18n } from './plugin-panel.i18n';
 import { surfacePanelI18n } from './surface-panel.i18n';
+import { liveVoiceI18n } from './live-voice.i18n';
 import { fileArtifactsI18n } from './file-artifacts.i18n';
 import { imageViewerI18n } from './image-viewer.i18n';
 import { fileContentSearchI18n } from './file-content-search.i18n';
@@ -249,6 +250,7 @@ export const dict: LocaleDictionary = {
   ...routingI18n.fr,
   ...pluginPanelI18n.fr,
   ...surfacePanelI18n.fr,
+  ...liveVoiceI18n['fr'],
   ...fileArtifactsI18n.fr,
   ...imageViewerI18n.fr,
   ...fileContentSearchI18n.fr,
