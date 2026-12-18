@@ -94,3 +94,9 @@ instead of holding a question nobody can answer.
 The picked agent is passed as `sendMessage`'s `agent` argument. Writing
 `pickSessionAgent` would also change what the chat composer sends next, which is
 not what a voice panel is being asked to do.
+
+### Why mint requests use the runtime transport
+
+The voice-session route belongs to the active OpenChamber runtime. `runtimeFetch`
+supplies its current base URL and authentication, including the relay path when
+one is active; a raw `fetch` would bind the request to the browser's own origin.
