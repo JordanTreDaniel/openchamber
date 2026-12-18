@@ -16,17 +16,8 @@ import { useSessionUIStore } from '@/sync/session-ui-store';
 import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { filterVisibleAgents, useAgentsStore } from '@/stores/useAgentsStore';
+import { useLiveVoicePanel } from '@/hooks/useLiveVoicePanel';
 
-/**
- * Live voice: talk to the session on screen, out loud.
- *
- * The panel is a window onto one module-level client (see
- * `lib/voice/live/live-voice-client.ts`), so closing it or switching surfaces
- * never ends a conversation — only Stop does. Everything here is a read of
- * that client's store plus four actions: start, stop, interrupt, clear.
- */
-
-/** One dot per state, in the app's status colours; only state, never decoration. */
 const STATUS_TONE = {
   idle: { dot: 'bg-muted-foreground/40', label: 'liveVoice.status.idle' },
   connecting: { dot: 'bg-status-info/60', label: 'liveVoice.status.connecting' },
@@ -37,11 +28,6 @@ const STATUS_TONE = {
   error: { dot: 'bg-status-error', label: 'liveVoice.status.error' },
 } as const satisfies Record<LiveVoiceStatus, { dot: string; label: I18nKey }>;
 
-/**
- * Only `marin` is verified against `gpt-live`; the rest are the realtime
- * voices OpenAI documents, offered because a wrong one is refused at mint
- * with an error this panel shows. It never silently falls back.
- */
 const VOICES = [DEFAULT_VOICE, 'alloy', 'shimmer', 'echo', 'coral', 'verse'] as const;
 
 const TRANSCRIPT_LABEL = {
@@ -79,18 +65,6 @@ export const LiveVoicePanel: React.FC = () => {
 
   const title = useSessionTitle(binding?.sessionId ?? null);
 
-  // Bind to the chat on screen the first time the panel is looked at, and
-  // never rebind a live conversation out from under the user.
-  React.useEffect(() => {
-    if (running || binding) return;
-    if (!chat.sessionId || !chat.directory) return;
-    getLiveVoiceClient().bind({
-      sessionId: chat.sessionId,
-      directory: chat.directory,
-      title: useGlobalSessionsStore.getState().activeSessions.find((session) => session.id === chat.sessionId)?.title ?? null,
-    });
-  }, [binding, chat.directory, chat.sessionId, running]);
-
   const bindToCurrentChat = React.useCallback(() => {
     if (running || !chat.sessionId || !chat.directory) return;
     getLiveVoiceClient().bind({
@@ -105,12 +79,7 @@ export const LiveVoicePanel: React.FC = () => {
   const canStart = Boolean(binding) && !running;
   const showReconnect = !running && (status === 'error' || status === 'ended');
 
-  const scrollRef = React.useRef<HTMLElement | null>(null);
-  React.useEffect(() => {
-    const element = scrollRef.current;
-    if (!element) return;
-    element.scrollTop = element.scrollHeight;
-  }, [transcript]);
+  const scrollRef = useLiveVoicePanel(chat, binding, running, transcript);
 
   const chatDiffers = Boolean(chat.sessionId) && chat.sessionId !== binding?.sessionId;
 

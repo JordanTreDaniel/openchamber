@@ -1,43 +1,31 @@
-/**
- * The live voice client — one module-level instance for the whole app.
- *
- * It is not effect-scoped and must not become so. A voice session costs money
- * per minute and owns the microphone; mounting it under a React effect means
- * a surface switch (or Strict Mode's double invoke) either mints two sessions
- * or drops the one the user is talking through. The panel's Start button is
- * the only entry point, and `teardown` is the only exit.
- *
- * The three responsibilities, in the order a conversation meets them:
- *
- *   1. transport  — mint the WebRTC session through `/api`, keep the
- *                   `oai-events` channel, and tear all of it down exactly once.
- *   2. delegation — turn an inbound delegation into one queued job: reconstruct
- *                   the task from what was heard, prompt the bound OpenCode
- *                   session, and follow the run to its real end.
- *   3. narration  — pace what goes back: silent `thinking` pings while the
- *                   agent works, one short spoken `commentary` fragment every
- *                   ten seconds, and the answer chunked at the end.
- *
- * What it never does: cancel work on barge-in, speak through a local voice,
- * or guess at an answer the agent did not give. `DOCUMENTATION.md` beside
- * this file records why each of those is a rule.
- */
+
 
 import type { StoreApi } from 'zustand';
-import { z } from 'zod';
 
-import { flattenAssistantTextParts } from '@/lib/messages/messageText';
 import type { DirectoryStore } from '@/sync/child-store';
 import { subscribeDirectoryForm, subscribeDirectorySessionMessages } from '@/sync/child-store';
 import { subscribeSessionStatusTransitions } from '@/sync/global-session-status';
-import { getSyncChildStores } from '@/sync/sync-refs';
-import { abortCurrentOperation, getSessionLastAssistantModel } from '@/sync/session-actions';
+import { abortCurrentOperation } from '@/sync/session-actions';
 import { useSessionUIStore } from '@/sync/session-ui-store';
 import { getRuntimeKey } from '@/lib/runtime-switch';
-import { useConfigStore } from '@/stores/useConfigStore';
-import { useContextStore } from '@/stores/contextStore';
+import { runtimeFetch } from '@/lib/runtime-fetch';
+import { afterDelay } from '@/lib/timing/afterDelay';
+import { everyDelay } from '@/lib/timing/everyDelay';
 
 import { useLiveVoiceStore, type VoiceBinding } from './live-voice-store';
+import { appendTranscriptDelta, type OpenLines } from './live-voice-transcript';
+import {
+  HARD_JOB_TIMEOUT_MS,
+  PROMPT_TIMEOUT_MS,
+  mintResponseSchema,
+  readLastAssistantMessage,
+  readMessageIds,
+  resolveDirectoryStore,
+  resolveSendConfig,
+  resolveSessionStatus,
+  waitForIce,
+  withTimeout,
+} from './live-voice-runtime';
 import {
   DATA_CHANNEL,
   DEFAULT_CLOSE_REASON,
@@ -66,10 +54,6 @@ import {
   type OutboundType,
 } from './realtime-protocol';
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
 type Job = {
   delegationId: string;
   seq: number;
@@ -77,57 +61,28 @@ type Job = {
   taskKey: string;
   sessionId: string;
   directory: string;
-  /** Full text of this turn's assistant message, replaced as it grows. */
+
   buffer: string;
-  /** Message ids that existed before the prompt — anything else is our answer. */
+
   baselineMessageIds: Set<string>;
   lastThinkingAt: number;
   lastCommentaryAt: number;
   lastSpokenText: string;
-  /** Set once this job's own `execution.started` equivalent is observed. */
+
   sawStart: boolean;
   finished: boolean;
-  /** True when a question interrupted it, so its partial text is not the answer. */
+
   interrupted: boolean;
-  timers: ReturnType<typeof setTimeout>[];
-  intervals: ReturnType<typeof setInterval>[];
+  cancelers: Array<() => void>;
   unsubscribers: Array<() => void>;
 };
 
-type AppendJob = AppendPayload;
-
-/** One open transcript row per speaker, so deltas extend instead of stacking. */
-type OpenLine = { id: string; endMs: number | null };
-
-/** Both speaker rows: each is open (id and last timestamp) or closed. */
-type OpenLines = { you: OpenLine | null; voice: OpenLine | null };
-
 type TeardownOptions = {
-  /** Shown in the panel and stops the run; omit for a user-requested stop. */
+
   error?: string;
-  /** Protocol reason, when the far side closed the session. */
+
   reason?: string;
 };
-
-/**
- * What our own mint endpoint returns: an SDP answer under `data.transport` on
- * success, a message or error string on refusal. Parsed rather than asserted,
- * so a body of any other shape degrades to the HTTP status in the panel
- * instead of pretending to hold an answer.
- */
-const mintResponseSchema = z.object({
-  data: z.object({ transport: z.object({ sdp: z.string().optional() }).optional() }).optional(),
-  message: z.string().optional(),
-  error: z.string().optional(),
-});
-
-const HARD_JOB_TIMEOUT_MS = 5 * 60 * 1000;
-/** How long a prompt response may take before the job is called a failure. */
-const PROMPT_TIMEOUT_MS = 30_000;
-
-// ---------------------------------------------------------------------------
-// Client
-// ---------------------------------------------------------------------------
 
 class LiveVoiceClient {
   private pc: RTCPeerConnection | null = null;
@@ -135,7 +90,6 @@ class LiveVoiceClient {
   private mic: MediaStream | null = null;
   private audio: HTMLAudioElement | null = null;
 
-  /** Guards double starts: Strict Mode, a double click, a reconnect race. */
   private running = false;
 
   private inputTurns: InputTurn[] = [];
@@ -146,8 +100,8 @@ class LiveVoiceClient {
   private delegationSeq = 0;
   private recentTasks: Array<{ key: string; at: number }> = [];
 
-  private outbound: AppendJob[] = [];
-  private outboundTimer: ReturnType<typeof setTimeout> | null = null;
+  private outbound: AppendPayload[] = [];
+  private cancelOutboundTimer: (() => void) | null = null;
   private lastSentKey = '';
 
   private openLines: OpenLines = { you: null, voice: null };
@@ -155,13 +109,10 @@ class LiveVoiceClient {
 
   private readonly store = useLiveVoiceStore;
 
-  // -- public surface -------------------------------------------------------
-
   isRunning(): boolean {
     return this.running;
   }
 
-  /** Everything the panel and a headless check need to see, and nothing secret. */
   snapshot() {
     return {
       running: this.running,
@@ -179,17 +130,11 @@ class LiveVoiceClient {
     };
   }
 
-  /** Bind the panel to an existing session. Refused while a session is live. */
   bind(binding: VoiceBinding | null): void {
     if (this.running) return;
     this.store.getState().setBinding(binding);
   }
 
-  /**
-   * Mint a voice session and start listening. Idempotent: a second call while
-   * one is running is ignored, which is what keeps Strict Mode from billing
-   * for two.
-   */
   async start(): Promise<void> {
     if (this.running) return;
 
@@ -229,9 +174,6 @@ class LiveVoiceClient {
         this.attachAudio(remoteStream);
       };
 
-      // Three ways a transport dies. All of them land in the same idempotent
-      // teardown, so the microphone can never outlive the connection and a
-      // stale `running` flag can never swallow the next Start.
       pc.onconnectionstatechange = () => {
         if (pc !== this.pc) return;
         const state = pc.connectionState;
@@ -247,7 +189,7 @@ class LiveVoiceClient {
         }
       };
 
-      const dc = pc.createDataChannel(DATA_CHANNEL_NAME);
+      const dc = pc.createDataChannel(DATA_CHANNEL);
       this.dc = dc;
       dc.onopen = () => {
         if (this.store.getState().status === 'connecting') this.store.getState().setStatus('listening');
@@ -268,17 +210,17 @@ class LiveVoiceClient {
         return;
       }
 
-      const response = await fetch(VOICE_SESSION_ENDPOINT, {
+      const response = await runtimeFetch(VOICE_SESSION_ENDPOINT, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        directory: binding.directory,
         body: JSON.stringify({
           model: VOICE_MODEL,
           transport: { type: 'webrtc', sdp },
           session: {
             instructions: DEFAULT_INSTRUCTIONS,
             audio: { output: { voice: this.store.getState().voice || DEFAULT_VOICE } },
-            // Forced, never defaulted: without it the model answers work
-            // itself instead of delegating, and nothing reaches the agent.
+
             delegation: { type: 'client' },
           },
         }),
@@ -303,8 +245,7 @@ class LiveVoiceClient {
       await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
       this.store.getState().appendTranscript('marker', 'Voice session connected.');
-      // Stay in `connecting` until the channel is genuinely open: until then
-      // every append would be dropped silently, so claiming to listen is a lie.
+
       if (dc.readyState === 'open') this.store.getState().setStatus('listening');
     } catch (error) {
       const message = error instanceof Error && error.name === 'NotAllowedError'
@@ -314,23 +255,16 @@ class LiveVoiceClient {
     }
   }
 
-  /** User-requested stop. Always available, always idempotent. */
   stop(): void {
     this.teardown({});
   }
 
-  /** Stop and mint again — the Reconnect path after a dropped transport. */
   async reconnect(): Promise<void> {
     this.teardown({});
     this.store.getState().setStatus('idle');
     await this.start();
   }
 
-  /**
-   * Interrupt for a blocked agent: `instructions.append` is the only verb
-   * that cuts speech, and the prompt is aborted so the agent is not left
-   * holding a question nobody can answer.
-   */
   interruptForQuestion(): void {
     const job = this.activeJob;
     const question = this.store.getState().pendingQuestion;
@@ -348,13 +282,10 @@ class LiveVoiceClient {
     if (this.running) this.store.getState().setStatus('listening');
   }
 
-  /** Clear the panel's transcript without touching the transport. */
   clearTranscript(): void {
     this.store.getState().clearTranscript();
     this.openLines = { you: null, voice: null };
   }
-
-  // -- transport plumbing ---------------------------------------------------
 
   private attachAudio(stream: MediaStream): void {
     if (!this.audio) {
@@ -367,28 +298,19 @@ class LiveVoiceClient {
     }
     this.audio.srcObject = stream;
     void this.audio.play().catch(() => {
-      // Autoplay can require a gesture; pressing Start is one, so a rejection
-      // here means the browser still refused. The panel's status pill says
-      // connected, so nothing is silently lost — the user hears it after the
-      // next click.
+
     });
   }
 
-  /**
-   * The single exit. Stops the microphone first (a live track outliving the
-   * call is the defect this replaces), then the channel, the peer, the audio
-   * element, the jobs and every watcher. Safe to call from any state, any
-   * number of times, from inside any of those handlers.
-   */
   private teardown(options: TeardownOptions): void {
     const wasRunning = this.running;
     this.running = false;
 
     this.finishAllJobs();
 
-    if (this.outboundTimer) {
-      clearTimeout(this.outboundTimer);
-      this.outboundTimer = null;
+    if (this.cancelOutboundTimer) {
+      this.cancelOutboundTimer();
+      this.cancelOutboundTimer = null;
     }
     this.outbound = [];
     this.lastSentKey = '';
@@ -396,8 +318,8 @@ class LiveVoiceClient {
     for (const unsubscribe of this.statusUnsubscribers) {
       try {
         unsubscribe();
+      // oxlint-disable-next-line no-empty
       } catch {
-        // A listener that already detached is not a failure.
       }
     }
     this.statusUnsubscribers = [];
@@ -406,8 +328,8 @@ class LiveVoiceClient {
       for (const track of this.mic.getTracks()) {
         try {
           track.stop();
+        // oxlint-disable-next-line no-empty
         } catch {
-          // Ignore: the track is being discarded either way.
         }
       }
       this.mic = null;
@@ -421,8 +343,8 @@ class LiveVoiceClient {
       dc.onclose = null;
       try {
         dc.close();
+      // oxlint-disable-next-line no-empty
       } catch {
-        // Ignore.
       }
     }
 
@@ -434,8 +356,8 @@ class LiveVoiceClient {
       pc.ontrack = null;
       try {
         pc.close();
+      // oxlint-disable-next-line no-empty
       } catch {
-        // Ignore.
       }
     }
 
@@ -472,8 +394,6 @@ class LiveVoiceClient {
     store.appendTranscript('marker', 'Voice session stopped.');
   }
 
-  // -- inbound --------------------------------------------------------------
-
   private handleInbound(frame: InboundFrame): void {
     const event = parseInboundEvent(frame);
     if (!event) return;
@@ -489,7 +409,7 @@ class LiveVoiceClient {
 
       case INBOUND.CLOSED: {
         const reason = event.reason ?? DEFAULT_CLOSE_REASON;
-        // The far side owns the exit; teardown still owns the microphone.
+
         this.teardown({ reason });
         return;
       }
@@ -503,20 +423,19 @@ class LiveVoiceClient {
         const delta = event.delta ?? '';
         if (!delta) return;
         this.inputTurns = appendInputTurn(this.inputTurns, delta, event.start_ms, event.end_ms);
-        this.appendTranscriptDelta('you', delta, event.end_ms);
+        appendTranscriptDelta(store, this.openLines, 'you', delta, event.end_ms);
         return;
       }
 
       case INBOUND.OUTPUT_TRANSCRIPT: {
         const delta = event.delta ?? '';
         if (!delta) return;
-        this.appendTranscriptDelta('voice', delta, event.end_ms);
+        appendTranscriptDelta(store, this.openLines, 'voice', delta, event.end_ms);
         return;
       }
 
       case INBOUND.ERROR: {
-        // Never dropped: this is the only report that an append was rejected
-        // (a 500-token overflow arrives exactly this way).
+
         const message = describeProtocolError(event);
         store.setError(message);
         store.appendTranscript('error', message);
@@ -528,25 +447,6 @@ class LiveVoiceClient {
     }
   }
 
-  /**
-   * Transcript deltas carry no end-of-line marker, so a gap in timestamps
-   * starts a new row. Same rule as speaker turns, different consumer.
-   */
-  private appendTranscriptDelta(kind: 'you' | 'voice', delta: string, endMs?: number): void {
-    const store = this.store.getState();
-    const open = this.openLines[kind];
-    const gap = open && endMs !== undefined && open.endMs !== null ? endMs - open.endMs : Number.POSITIVE_INFINITY;
-    if (!open || gap > LIMITS.TURN_GAP_MS) {
-      const id = store.appendTranscript(kind, delta);
-      this.openLines[kind] = { id, endMs: endMs !== undefined ? endMs : null };
-      return;
-    }
-    store.extendTranscript(open.id, delta);
-    if (endMs !== undefined) open.endMs = endMs;
-  }
-
-  // -- delegation -----------------------------------------------------------
-
   private handleDelegation(delegationId: string | undefined): void {
     const store = this.store.getState();
     if (!delegationId) return;
@@ -554,7 +454,6 @@ class LiveVoiceClient {
     const { task, nextCursor } = reconstructTask(this.inputTurns, this.delegatedUpTo);
     this.delegatedUpTo = nextCursor;
 
-    // Nothing was said: prompting here would re-run the previous request.
     if (!isPromptableTask(task)) {
       store.appendTranscript('marker', 'Delegation with nothing behind it — nothing was prompted.');
       this.settleStatus();
@@ -594,16 +493,13 @@ class LiveVoiceClient {
       sawStart: false,
       finished: false,
       interrupted: false,
-      timers: [],
-      intervals: [],
+      cancelers: [],
       unsubscribers: [],
     };
 
     store.appendTranscript('marker', `Delegated #${job.seq} — ${task.slice(0, 140)}`);
     store.setLastTask(task);
 
-    // Immediate and silent. It does NOT reliably mute the spoken "on it",
-    // so nothing downstream may depend on that acknowledgement being absent.
     this.enqueue(OUTBOUND.THINKING, delegationId, clampForAppend(task));
 
     this.queue.push(job);
@@ -640,8 +536,6 @@ class LiveVoiceClient {
       return;
     }
 
-    // Subscribe before prompting: a fast answer must not land between the
-    // prompt and the subscription.
     job.unsubscribers.push(subscribeDirectorySessionMessages(childStore, job.sessionId, () => {
       if (job.finished) return;
       const latest = readLastAssistantMessage(childStore, job.sessionId);
@@ -656,10 +550,6 @@ class LiveVoiceClient {
     }));
     this.notePendingQuestion(childStore, job.sessionId);
 
-    // One turn end, and only one: the status leaving `busy` after this job's
-    // own start. `step.ended` is deliberately not consulted — a prompt ends a
-    // step after every tool call, which would close the job on an empty step
-    // and lose the answer.
     job.unsubscribers.push(subscribeSessionStatusTransitions((sessionId, activeSessionIds) => {
       if (job.finished || sessionId !== job.sessionId) return;
       if (activeSessionIds.has(sessionId)) {
@@ -670,19 +560,15 @@ class LiveVoiceClient {
       if (job.sawStart) this.completeTurn(job);
     }));
 
-    // Silent progress pings, cheap enough to send blind.
-    job.intervals.push(setInterval(() => {
+    job.cancelers.push(everyDelay(1000, () => {
       if (job.finished || !job.buffer.trim()) return;
       const now = Date.now();
       if (now - job.lastThinkingAt < LIMITS.THINKING_EVERY_MS) return;
       job.lastThinkingAt = now;
       this.enqueue(OUTBOUND.THINKING, job.delegationId, tailForAppend(job.buffer, 1200));
-    }, 1000));
+    }));
 
-    // Fallback for the case where this prompt's own execution events never
-    // arrive at all (a late attach, a server restart mid-job). Generous on
-    // purpose, and only when the start was never seen.
-    job.timers.push(setTimeout(() => {
+    job.cancelers.push(afterDelay(LIMITS.QUIESCENCE_MS, () => {
       if (job.finished || job.sawStart) return;
       const status = resolveSessionStatus(job.sessionId, job.directory);
       if (status === 'busy') {
@@ -691,13 +577,12 @@ class LiveVoiceClient {
         return;
       }
       this.completeTurn(job);
-    }, LIMITS.QUIESCENCE_MS));
+    }));
 
-    // A job that never reports an end must not leave the panel in WORKING.
-    job.timers.push(setTimeout(() => {
+    job.cancelers.push(afterDelay(HARD_JOB_TIMEOUT_MS, () => {
       if (job.finished) return;
       this.completeTurn(job);
-    }, HARD_JOB_TIMEOUT_MS));
+    }));
 
     const sent = await this.postPrompt(job);
     if (!sent) return;
@@ -746,11 +631,6 @@ class LiveVoiceClient {
     }
   }
 
-  /**
-   * Speak this turn's answer and let the panel settle. Called from the turn
-   * end, the quiescence fallback and the hard timeout alike: whichever gets
-   * here first wins, and every one of them leaves the status at `listening`.
-   */
   private completeTurn(job: Job): void {
     if (job.finished) return;
 
@@ -767,16 +647,13 @@ class LiveVoiceClient {
     }
 
     if (!spokenAnswer) {
-      // A job that only ran tools produces no final text. Say something
-      // neutral rather than leave silence — but never invent a result.
+
       this.enqueue(OUTBOUND.COMMENTARY, job.delegationId, 'That is done.');
       this.store.getState().appendTranscript('spoken', 'That is done.');
       this.settleStatus();
       return;
     }
 
-    // A final answer is spoken whatever its length: "main" and "4" are real
-    // answers, and the fragment minimum exists for progress only.
     if (spokenAnswer !== job.lastSpokenText) {
       for (const chunk of chunkByBytes(spokenAnswer, LIMITS.CHUNK_BYTES)) {
         this.enqueue(OUTBOUND.COMMENTARY, job.delegationId, clampForAppend(chunk));
@@ -797,15 +674,13 @@ class LiveVoiceClient {
   private finishJob(job: Job): void {
     if (job.finished) return;
     job.finished = true;
-    for (const timer of job.timers) clearTimeout(timer);
-    for (const interval of job.intervals) clearInterval(interval);
-    job.timers = [];
-    job.intervals = [];
+    for (const cancel of job.cancelers) cancel();
+    job.cancelers = [];
     for (const unsubscribe of job.unsubscribers) {
       try {
         unsubscribe();
+      // oxlint-disable-next-line no-empty
       } catch {
-        // Ignore.
       }
     }
     job.unsubscribers = [];
@@ -820,11 +695,9 @@ class LiveVoiceClient {
     this.activeJob = null;
   }
 
-  /** Never leave the panel showing WORKING or DELEGATING after a job ends. */
   private settleStatus(): void {
     if (!this.running) return;
-    // A queued job may have taken over while this one finished; its status is
-    // the truth now, not ours.
+
     if (this.activeJob) return;
     const status = this.store.getState().status;
     if (status === 'working' || status === 'delegating') {
@@ -861,14 +734,6 @@ class LiveVoiceClient {
     });
   }
 
-  // -- outbound -------------------------------------------------------------
-
-  /**
-   * Queue one append. Everything leaves through here so the pacing holds for
-   * answers, fragments and pings alike: three chunks landing in the same
-   * millisecond is what the reference implementation did, and the model reads
-   * a burst as one run-on.
-   */
   private enqueue(type: OutboundType, delegationId: string, content: string): void {
     if (!this.running) return;
     const trimmed = clampForAppend(content);
@@ -880,12 +745,12 @@ class LiveVoiceClient {
   }
 
   private scheduleOutbound(): void {
-    if (this.outboundTimer || this.outbound.length === 0) return;
-    this.outboundTimer = setTimeout(() => {
-      this.outboundTimer = null;
+    if (this.cancelOutboundTimer || this.outbound.length === 0) return;
+    this.cancelOutboundTimer = afterDelay(LIMITS.APPEND_GAP_MS, () => {
+      this.cancelOutboundTimer = null;
       this.flushOne();
       this.scheduleOutbound();
-    }, LIMITS.APPEND_GAP_MS);
+    });
   }
 
   private flushOne(): void {
@@ -907,135 +772,12 @@ class LiveVoiceClient {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/** The fixed channel name, aliased so the class body reads cleanly. */
-const DATA_CHANNEL_NAME = DATA_CHANNEL;
-
-const waitForIce = (pc: RTCPeerConnection, timeoutMs: number): Promise<void> => {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      pc.removeEventListener('icegatheringstatechange', check);
-      resolve();
-    };
-    const check = () => {
-      if (pc.iceGatheringState === 'complete') done();
-    };
-    const timer = setTimeout(done, timeoutMs);
-    pc.addEventListener('icegatheringstatechange', check);
-  });
-};
-
-const withTimeout = async <T>(promise: Promise<T>, ms: number, message: string): Promise<T> => {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), ms);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-};
-
-const resolveDirectoryStore = (directory: string): StoreApi<DirectoryStore> | null => {
-  if (!directory) return null;
-  try {
-    return getSyncChildStores().getChild(directory) ?? null;
-  } catch {
-    return null;
-  }
-};
-
-const readMessageIds = (directory: string, sessionId: string): Set<string> => {
-  const store = resolveDirectoryStore(directory);
-  if (!store) return new Set();
-  const messages = store.getState().message[sessionId] ?? [];
-  return new Set(messages.map((message) => message.id));
-};
-
-const readLastAssistantMessage = (
-  store: StoreApi<DirectoryStore>,
-  sessionId: string,
-): { id: string; text: string } | null => {
-  const state = store.getState();
-  const messages = state.message[sessionId];
-  if (!messages || messages.length === 0) return null;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message?.role !== 'assistant') continue;
-    return { id: message.id, text: flattenAssistantTextParts(state.part[message.id] ?? []) };
-  }
-  return null;
-};
-
-/**
- * Is this session working right now, read the way the chat reads it: the live
- * status first, then a trailing assistant message that has not completed as
- * the evidence of a turn the status map missed.
- */
-const resolveSessionStatus = (sessionId: string, directory: string): 'busy' | 'idle' => {
-  const store = resolveDirectoryStore(directory);
-  if (!store) return 'idle';
-  const state = store.getState();
-  const status = state.session_status[sessionId]?.type;
-  if (status === 'busy' || status === 'retry') return 'busy';
-  const messages = state.message[sessionId] ?? [];
-  const last = messages[messages.length - 1];
-  // `role === 'assistant'` narrows to the message shape that carries a
-  // completion timestamp; absent (or null, from a malformed payload) means the
-  // turn has not finished, which is the evidence this function is after.
-  if (last?.role === 'assistant' && last.time.completed == null) {
-    return 'busy';
-  }
-  return 'idle';
-};
-
-/** Which model and agent a delegation prompt runs as. */
-type SendConfig = {
-  providerID: string | undefined;
-  modelID: string | undefined;
-  agent: string | undefined;
-};
-
-/**
- * Which model and agent the delegation prompt runs as. The session's own last
- * assistant model wins over the composer's picker: a voice job must not change
- * the model of a session the user is reading in another tab.
- */
-const resolveSendConfig = (sessionId: string): SendConfig => {
-  const lastUsed = getSessionLastAssistantModel(sessionId);
-  const config = useConfigStore.getState();
-  // The panel's own pick wins: it is the one the user chose for voice work,
-  // and it never writes the chat composer's selection.
-  const agent = useLiveVoiceStore.getState().agentName
-    ?? useContextStore.getState().getSessionAgentSelection(sessionId)
-    ?? config.currentAgentName
-    ?? undefined;
-  return {
-    providerID: lastUsed?.providerID ?? config.currentProviderId ?? undefined,
-    modelID: lastUsed?.modelID ?? config.currentModelId ?? undefined,
-    agent,
-  };
-};
-
-// ---------------------------------------------------------------------------
-// Singleton
-// ---------------------------------------------------------------------------
-
 let client: LiveVoiceClient | null = null;
 
 export const getLiveVoiceClient = (): LiveVoiceClient => {
   if (!client) {
     client = new LiveVoiceClient();
-    // A reload cannot keep the session: the peer connection dies with the
-    // page, so the microphone must be released before the tab goes.
+
     if ('window' in globalThis) {
       window.addEventListener('beforeunload', () => client?.stop());
     }
@@ -1045,16 +787,11 @@ export const getLiveVoiceClient = (): LiveVoiceClient => {
 
 declare global {
   interface Window {
-    /** The transport handle a headless check reads; nothing in the app reads it back. */
+
     openchamberLiveVoice?: { snapshot: () => ReturnType<LiveVoiceClient['snapshot']> };
   }
 }
 
-/**
- * The same handle on `window`, so a headless check can assert transport state
- * (`pc`, `dc`, mic tracks) without a build step or a test hook. Reached from
- * `page.evaluate` only; nothing in the app reads it back.
- */
 if ('window' in globalThis) {
   window.openchamberLiveVoice = {
     snapshot: () => getLiveVoiceClient().snapshot(),
