@@ -1129,6 +1129,10 @@
       "scope": "device",
       "local": true
     },
+    "formOpenUiBlocks": {
+      "scope": "device",
+      "local": true
+    },
     "agentMemoryViewedAt": {
       "scope": "device",
       "local": true

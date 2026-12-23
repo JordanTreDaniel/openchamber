@@ -396,6 +396,7 @@ const uiStorePersistOptions = {
     alwaysShowScrollbars: state.alwaysShowScrollbars,
     mobileKeepScreenAwake: state.mobileKeepScreenAwake,
     questionsInChat: state.questionsInChat,
+    formOpenUiBlocks: state.formOpenUiBlocks,
     notifyOnCompletion: state.notifyOnCompletion,
     notifyOnPullRequests: state.notifyOnPullRequests,
     notifyOnError: state.notifyOnError,

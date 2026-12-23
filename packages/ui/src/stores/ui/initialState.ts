@@ -167,6 +167,7 @@ export const createInitialUIState = (): Pick<UIStore,
   | 'alwaysShowScrollbars'
   | 'mobileKeepScreenAwake'
   | 'questionsInChat'
+  | 'formOpenUiBlocks'
   | 'notifyOnCompletion'
   | 'notifyOnPullRequests'
   | 'notifyOnError'
@@ -402,6 +403,7 @@ export const createInitialUIState = (): Pick<UIStore,
   alwaysShowScrollbars: false,
   mobileKeepScreenAwake: 'off',
   questionsInChat: false,
+  formOpenUiBlocks: false,
   notifyOnCompletion: true,
   notifyOnPullRequests: true,
   notifyOnError: true,

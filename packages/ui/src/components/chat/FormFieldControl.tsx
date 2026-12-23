@@ -8,9 +8,14 @@ import { cn } from '@/lib/utils';
 import { useI18n } from '@/lib/i18n';
 import { dominantTextDirection } from '@/lib/i18n/textDirection';
 import { FORM_CUSTOM_TEXTAREA_MIN_HEIGHT, getFormCustomTextareaHeight } from './formTextareaSizing';
+import { useUIStore } from '@/stores/useUIStore';
 import { FormMarkdown } from './FormMarkdown';
 import { isRecommendedOption, stripRecommendedMarker } from './formSerializers';
 import { type FormValues, isAnswerableField, toFiniteNumber, valueOf } from './formCardState';
+import { extractOpenUiBlock, serializeOpenUiAnswer } from './formOpenUi';
+import type { UiBlockHost } from './uiBlocks/UiBlock';
+import { uiBlockAnswerData, type UiBlockAnswer, type UiBlockAnswerData } from './uiBlocks/answer';
+import { useUiBlockComponent } from './uiBlocks/useUiBlockComponent';
 
 
 interface AutoGrowTextareaProps {
@@ -102,6 +107,33 @@ const dir = dominantTextDirection(
     field.description,
     ...('options' in field ? field.options ?? [] : []).flatMap((option) => [option.label, option.description]),
 );
+const formOpenUiBlocks = useUIStore((state) => state.formOpenUiBlocks);
+const openUiBlock = React.useMemo(
+    () => (formOpenUiBlocks && field.type === 'string' && (field.options?.length ?? 0) === 0 ? extractOpenUiBlock(field.description) : null),
+    [formOpenUiBlocks, field.type, 'options' in field ? field.options : undefined, field.description],
+);
+const openUiAnswered = React.useMemo<UiBlockAnswerData | null>(() => {
+    if (openUiBlock === null) return null;
+    const text = value.text.trim();
+    if (text.length === 0) return null;
+    try {
+        const parsed = JSON.parse(text) as unknown;
+        const result = uiBlockAnswerData.safeParse(parsed);
+        return result.success ? result.data : null;
+    } catch {
+        return null;
+    }
+}, [openUiBlock, value.text]);
+const submitOpenUi = React.useCallback((answer: UiBlockAnswer) => {
+    updateValue(field.key, { text: serializeOpenUiAnswer(answer) });
+    return Promise.resolve();
+}, [field.key, updateValue]);
+const openUiHost = React.useMemo<UiBlockHost>(() => ({
+    kind: 'page',
+    submit: isResponding ? null : submitOpenUi,
+    answered: openUiAnswered,
+}), [isResponding, submitOpenUi, openUiAnswered]);
+const UiBlock = useUiBlockComponent(openUiBlock !== null);
 
 return (
         <div key={field.key} dir={dir} className="px-1.5 py-1">
@@ -114,7 +146,20 @@ return (
                 ) : null}
             </div>
             {field.description ? (
-                <FormMarkdown content={field.description} size="micro" className="text-muted-foreground mb-1" />
+                openUiBlock ? (
+                    <>
+                        {openUiBlock.rest ? (
+                            <FormMarkdown content={openUiBlock.rest} size="micro" className="text-muted-foreground mb-1" />
+                        ) : null}
+                        {UiBlock ? (
+                            <UiBlock source={openUiBlock.code} complete host={openUiHost} />
+                        ) : (
+                            <pre dir="ltr" data-chat-quote-pending="true"><code>{openUiBlock.code}</code></pre>
+                        )}
+                    </>
+                ) : (
+                    <FormMarkdown content={field.description} size="micro" className="text-muted-foreground mb-1" />
+                )
             ) : null}
 
             {field.type === 'external' ? (

@@ -63,6 +63,7 @@ export const createPreferenceActions: UIStoreSlice<
   | 'setAlwaysShowScrollbars'
   | 'setMobileKeepScreenAwake'
   | 'setQuestionsInChat'
+  | 'setFormOpenUiBlocks'
   | 'setShowOpenCodeUpdateNotifications'
   | 'setInputSpellcheckEnabled'
   | 'setLargeTextPasteBehavior'
@@ -344,6 +345,10 @@ export const createPreferenceActions: UIStoreSlice<
 
   setQuestionsInChat: (value) => {
     set({ questionsInChat: value });
+  },
+
+  setFormOpenUiBlocks: (value) => {
+    set({ formOpenUiBlocks: value });
   },
 
   setShowOpenCodeUpdateNotifications: (value) => {
