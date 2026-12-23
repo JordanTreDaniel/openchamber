@@ -296,6 +296,7 @@ export interface UIStore {
   alwaysShowScrollbars: boolean;
   mobileKeepScreenAwake: MobileKeepScreenAwake;
   questionsInChat: boolean;
+  formOpenUiBlocks: boolean;
 
   notifyOnCompletion: boolean;
   notifyOnWorkDone: boolean;
@@ -610,6 +611,7 @@ export interface UIStore {
   setAlwaysShowScrollbars: (value: boolean) => void;
   setMobileKeepScreenAwake: (value: MobileKeepScreenAwake) => void;
   setQuestionsInChat: (value: boolean) => void;
+  setFormOpenUiBlocks: (value: boolean) => void;
   setNotifyOnCompletion: (value: boolean) => void;
   setNotifyOnWorkDone: (value: boolean) => void;
   setNotifyOnWaitingOnYou: (value: boolean) => void;

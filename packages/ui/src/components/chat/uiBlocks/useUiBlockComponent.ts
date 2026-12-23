@@ -9,9 +9,9 @@ export function onDemand<Props extends object>(load: () => Promise<React.Compone
     loaded = component;
     return component;
   });
-  function useLoadedComponent(): React.ComponentType<Props> | null {
+  function useLoadedComponent(enabled = true): React.ComponentType<Props> | null {
     const [failed, setFailed] = React.useState(false);
-    const requested = useOnDemandComponent(!loaded && !failed, loadOnce, () => setFailed(true));
+    const requested = useOnDemandComponent(enabled && !loaded && !failed, loadOnce, () => setFailed(true));
     return loaded ?? requested;
   }
   return Object.assign(useLoadedComponent, { load: () => importWithChunkRecovery(loadOnce) });

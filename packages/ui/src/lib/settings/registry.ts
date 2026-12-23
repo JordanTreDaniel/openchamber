@@ -667,6 +667,7 @@ export const LOCAL_DEVICE_KEYS = [
   'alwaysShowScrollbars',
   'mobileKeepScreenAwake',
   'questionsInChat',
+  'formOpenUiBlocks',
   'agentMemoryViewedAt',
   'lastSelectedModelOrigin',
 ] as const;
