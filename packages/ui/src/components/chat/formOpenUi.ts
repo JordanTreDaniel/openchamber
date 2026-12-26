@@ -8,10 +8,6 @@ export interface ExtractedOpenUiBlock {
 const OPENING_FENCE = /^ {0,3}(`{3,}|~{3,})openui-lang[ \t]*$/;
 const CLOSING_FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 
-/**
- * Removes the first ```openui-lang fenced block from a field description.
- * Returns the program source and any prose that remains around the fence.
- */
 export function extractOpenUiBlock(description: string | undefined): ExtractedOpenUiBlock | null {
     if (!description) return null;
     const lines = description.split(/\r?\n/);
@@ -42,16 +38,13 @@ export function extractOpenUiBlock(description: string | undefined): ExtractedOp
     return { code, rest };
 }
 
-/**
- * The structured OpenUI answer as stored in a string field's Form.Value.
- */
 export function serializeOpenUiAnswer(answer: UiBlockAnswer): string {
     const { button, value, values, note } = answer.data;
     return JSON.stringify({
         summary: answer.summary,
         button,
-        ...(value !== undefined ? { value } : {}),
+        value,
         values,
-        ...(note !== undefined ? { note } : {}),
+        note,
     });
 }

@@ -87,6 +87,8 @@ const AutoGrowTextarea = React.memo(function AutoGrowTextarea({
     );
 });
 
+type OpenUiBlockComponent = React.ComponentType<{ source: string; complete: boolean; host: UiBlockHost }>;
+
 export interface FormFieldControlProps {
     field: FormField;
     values: FormValues;
@@ -95,9 +97,10 @@ export interface FormFieldControlProps {
     isResponding: boolean;
     updateValue: (key: string, patch: Partial<FormValues[string]>) => void;
     onTextKeyDown: (event: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+    uiBlockComponent?: OpenUiBlockComponent;
 }
 
-export function FormFieldControl({ field, values, missing, showErrors, isResponding, updateValue, onTextKeyDown }: FormFieldControlProps) {
+export function FormFieldControl({ field, values, missing, showErrors, isResponding, updateValue, onTextKeyDown, uiBlockComponent }: FormFieldControlProps) {
 const { t } = useI18n();
 const value = valueOf(values, field.key);
 const isMissing = showErrors && missing.includes(field.key);
@@ -117,7 +120,7 @@ const openUiAnswered = React.useMemo<UiBlockAnswerData | null>(() => {
     const text = value.text.trim();
     if (text.length === 0) return null;
     try {
-        const parsed = JSON.parse(text) as unknown;
+        const parsed: unknown = JSON.parse(text);
         const result = uiBlockAnswerData.safeParse(parsed);
         return result.success ? result.data : null;
     } catch {
@@ -133,7 +136,8 @@ const openUiHost = React.useMemo<UiBlockHost>(() => ({
     submit: isResponding ? null : submitOpenUi,
     answered: openUiAnswered,
 }), [isResponding, submitOpenUi, openUiAnswered]);
-const UiBlock = useUiBlockComponent(openUiBlock !== null);
+const loadedUiBlock = useUiBlockComponent(openUiBlock !== null && uiBlockComponent === undefined);
+const UiBlock = uiBlockComponent ?? loadedUiBlock;
 
 return (
         <div key={field.key} dir={dir} className="px-1.5 py-1">

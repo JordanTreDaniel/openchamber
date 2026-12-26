@@ -14,6 +14,7 @@ import { everyDelay } from '@/lib/timing/everyDelay';
 
 import { useLiveVoiceStore, type VoiceBinding } from './live-voice-store';
 import { appendTranscriptDelta, type OpenLines } from './live-voice-transcript';
+import { attachRemoteAudio, createRemoteAudioElement } from './live-voice-audio';
 import {
   HARD_JOB_TIMEOUT_MS,
   PROMPT_TIMEOUT_MS,
@@ -287,46 +288,8 @@ class LiveVoiceClient {
   }
 
   private attachAudio(stream: MediaStream): void {
-    if (!this.audio) {
-      const audio = document.createElement('audio');
-      audio.autoplay = true;
-      audio.dataset.liveVoiceRemote = '';
-      audio.className = 'sr-only';
-      document.body.appendChild(audio);
-      this.audio = audio;
-    }
-    this.audio.srcObject = stream;
-    this.audio.muted = false;
-    this.audio.volume = 1;
-    void this.audio.play().catch((err: unknown) => {
-      // Autoplay can require a gesture; pressing Start is one, so a rejection
-      // here means the browser still refused. The panel's status pill says
-      // connected, so nothing is silently lost — the user hears it after the
-      // next click.
-      console.warn('[live-voice] remote audio blocked:', err instanceof Error ? err.name : String(err));
-      if (document.getElementById('lv-audio-unlock')) return;
-      const button = document.createElement('button');
-      button.id = 'lv-audio-unlock';
-      button.textContent = 'Enable voice audio';
-      button.style.position = 'fixed';
-      button.style.bottom = '24px';
-      button.style.right = '24px';
-      button.style.zIndex = '99999';
-      button.style.background = '#1f2937';
-      button.style.color = '#f9fafb';
-      button.style.padding = '10px 16px';
-      button.style.borderRadius = '8px';
-      button.style.border = 'none';
-      button.style.cursor = 'pointer';
-      button.onclick = () => {
-        void this.audio?.play().then(() => {
-          button.remove();
-        }).catch((retryErr: unknown) => {
-          console.warn('[live-voice] remote audio still blocked:', retryErr instanceof Error ? retryErr.name : String(retryErr));
-        });
-      };
-      document.body.appendChild(button);
-    });
+    this.audio ??= createRemoteAudioElement();
+    attachRemoteAudio(this.audio, stream);
   }
 
   private teardown(options: TeardownOptions): void {

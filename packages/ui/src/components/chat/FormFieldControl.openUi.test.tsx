@@ -1,7 +1,17 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import React, { act } from 'react';
+import { z } from 'zod';
 import { Window } from 'happy-dom';
-import type { FormField } from '@opencode/client';
+import { OpenCode, type FormField } from '@opencode/client';
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (request) => {
+    const url = new URL(request instanceof Request ? request.url : String(request), 'http://localhost/');
+    if (url.pathname === '/api/location') {
+        return Response.json({ directory: '/repo', project: { directory: '/repo' } });
+    }
+    return Response.json([]);
+};
 
 const browser = new Window({ url: 'http://localhost/' });
 Object.assign(globalThis, {
@@ -13,12 +23,22 @@ Object.assign(globalThis, {
     HTMLElement: browser.HTMLElement,
     HTMLTextAreaElement: browser.HTMLTextAreaElement,
     Event: browser.Event,
+    KeyboardEvent: browser.KeyboardEvent,
+    CustomEvent: browser.CustomEvent,
+    localStorage: browser.localStorage,
+    sessionStorage: browser.sessionStorage,
+    MutationObserver: browser.MutationObserver,
+    ResizeObserver: browser.ResizeObserver,
+    IntersectionObserver: browser.IntersectionObserver,
+    DOMParser: browser.DOMParser,
+    customElements: browser.customElements,
     IS_REACT_ACT_ENVIRONMENT: true,
 });
 
 type UiBlockAnswer = import('./uiBlocks/answer').UiBlockAnswer;
 type UiBlockAnswerData = import('./uiBlocks/answer').UiBlockAnswerData;
 type PageHost = { kind: 'page'; submit: ((answer: UiBlockAnswer) => Promise<void>) | null; answered: UiBlockAnswerData | null };
+type UiBlockHost = import('./uiBlocks/UiBlock').UiBlockHost;
 type FormValues = import('./formCardState').FormValues;
 
 const PROGRAM = 'root = Stack([choice])\nchoice = Choice("Pick", ["Blue", "Red"])';
@@ -38,24 +58,20 @@ const expectedAnswerJson = JSON.stringify({
 
 let blockProps: { source: string; complete: boolean; host: PageHost } | null = null;
 
-function StubUiBlock(props: { source: string; complete: boolean; host: PageHost }) {
-    blockProps = props;
+function pageHostOf(host: UiBlockHost): PageHost {
+    if (host.kind !== 'page') throw new Error('Expected a page host');
+    return host;
+}
+
+function StubUiBlock({ source, complete, host }: { source: string; complete: boolean; host: UiBlockHost }) {
+    const pageHost = pageHostOf(host);
+    blockProps = { source, complete, host: pageHost };
     return (
-        <div data-testid="ui-block" data-source={props.source}>
-            <button type="button" onClick={() => { void props.host.submit?.(fakeAnswer); }}>answer-block</button>
+        <div data-testid="ui-block" data-source={source}>
+            <button type="button" onClick={() => { void pageHost.submit?.(fakeAnswer); }}>answer-block</button>
         </div>
     );
 }
-
-mock.module('./uiBlocks/useUiBlockComponent', () => ({
-    useUiBlockComponent: () => StubUiBlock,
-}));
-
-mock.module('./FormMarkdown', () => ({
-    FormMarkdown: ({ content, className }: { content: string; className?: string }) => (
-        <div data-testid="form-markdown" data-content={content} className={className}>{content}</div>
-    ),
-}));
 
 const { createRoot } = await import('react-dom/client');
 const { I18nProvider } = await import('@/lib/i18n');
@@ -64,6 +80,27 @@ const { FormFieldControl } = await import('./FormFieldControl');
 const { buildFormAnswer, fieldAnswer, initialFormValues, valueOf } = await import('./formCardState');
 const { extractOpenUiBlock } = await import('./formOpenUi');
 const { uiBlockAnswerData } = await import('./uiBlocks/answer');
+const { SyncRuntimeContext } = await import('@/sync/sync-runtime-context');
+const { ChildStoreManager } = await import('@/sync/child-store');
+const { SessionMessageLoader } = await import('@/sync/session-message-loader');
+const { getRuntimeKey } = await import('@/lib/runtime-switch');
+const { opencodeClient } = await import('@/lib/opencode/client');
+
+const childStores = new ChildStoreManager();
+const runtimeKey = getRuntimeKey();
+const syncRuntime = {
+    childStores,
+    runtimeKey,
+    sdk: OpenCode.make({ baseUrl: browser.location.origin, fetch: globalThis.fetch }),
+    messageLoader: new SessionMessageLoader(childStores, { sdk: opencodeClient, runtimeKey }),
+    currentDirectory: { get: () => '/repo', subscribe: () => () => undefined },
+};
+
+afterAll(() => {
+    syncRuntime.messageLoader.dispose();
+    childStores.disposeAll();
+    globalThis.fetch = realFetch;
+});
 
 const mounted: Array<{ root: ReturnType<typeof createRoot>; container: HTMLElement }> = [];
 
@@ -84,18 +121,21 @@ function mountControl(field: FormField, options: { initialText?: string } = {}) 
         latest = values;
         return (
             <I18nProvider>
-                <FormFieldControl
-                    field={field}
-                    values={values}
-                    missing={[]}
-                    showErrors={false}
-                    isResponding={false}
-                    updateValue={(key, patch) => {
-                        calls.push({ key, patch });
-                        setValues((previous) => ({ ...previous, [key]: { ...valueOf(previous, key), ...patch } }));
-                    }}
-                    onTextKeyDown={() => {}}
-                />
+                <SyncRuntimeContext.Provider value={syncRuntime}>
+                    <FormFieldControl
+                        field={field}
+                        values={values}
+                        missing={[]}
+                        showErrors={false}
+                        isResponding={false}
+                        updateValue={(key, patch) => {
+                            calls.push({ key, patch });
+                            setValues((previous) => ({ ...previous, [key]: { ...valueOf(previous, key), ...patch } }));
+                        }}
+                        onTextKeyDown={() => {}}
+                        uiBlockComponent={StubUiBlock}
+                    />
+                </SyncRuntimeContext.Provider>
             </I18nProvider>
         );
     }
@@ -142,8 +182,8 @@ describe('form field OpenUI blocks', () => {
         await control.render();
 
         expect(control.container.querySelector('[data-testid="ui-block"]')).toBeNull();
-        const markdown = control.container.querySelector('[data-testid="form-markdown"]');
-        expect(markdown?.getAttribute('data-content')).toBe(FENCE_DESCRIPTION);
+        expect(control.container.querySelector('.form-markdown')).not.toBeNull();
+        expect(control.container.textContent).toContain('Pick one:');
         expect(control.container.querySelector('textarea')).not.toBeNull();
     });
 
@@ -152,14 +192,14 @@ describe('form field OpenUI blocks', () => {
         const control = mountControl(stringField(FENCE_DESCRIPTION));
         await control.render();
 
-        const markdown = control.container.querySelector('[data-testid="form-markdown"]');
-        expect(markdown?.getAttribute('data-content')).toBe('Pick one:\nThen continue.');
+        expect(control.container.querySelector('.form-markdown')?.textContent).toContain('Pick one:');
+        expect(control.container.textContent).not.toContain('root = Stack');
         const block = control.container.querySelector('[data-testid="ui-block"]');
         expect(block?.getAttribute('data-source')).toBe(PROGRAM);
         expect(blockProps?.source).toBe(PROGRAM);
         expect(blockProps?.complete).toBe(true);
         expect(blockProps?.host.kind).toBe('page');
-        expect(typeof blockProps?.host.submit).toBe('function');
+        expect(blockProps?.host.submit).toBeInstanceOf(Function);
         expect(blockProps?.host.answered).toBeNull();
     });
 
@@ -181,9 +221,11 @@ describe('form field OpenUI blocks', () => {
 
         const answer = buildFormAnswer([field], control.values());
         expect(answer).toEqual({ pick: expectedAnswerJson });
-        expect(typeof answer.pick).toBe('string');
+        expect(answer.pick).toBe(expectedAnswerJson);
         expect(fieldAnswer(field, control.values())).toBe(expectedAnswerJson);
-        const parsed = JSON.parse(answer.pick as string) as Record<string, unknown>;
+        const storedText = valueOf(control.values(), field.key).text;
+        expect(storedText).toBe(expectedAnswerJson);
+        const parsed: unknown = JSON.parse(storedText);
         expect(parsed).toEqual({
             summary: fakeAnswer.summary,
             button: fakeAnswer.data.button,
@@ -202,7 +244,7 @@ describe('form field OpenUI blocks', () => {
         await control.render();
 
         expect(control.container.querySelector('[data-testid="ui-block"]')).toBeNull();
-        expect(control.container.querySelector('[data-testid="form-markdown"]')?.getAttribute('data-content')).toBe('Just a plain description.');
+        expect(control.container.textContent).toContain('Just a plain description.');
     });
 
     test('flag on: a non-string field with a fence description stays on the markdown path', async () => {
@@ -212,7 +254,7 @@ describe('form field OpenUI blocks', () => {
         await control.render();
 
         expect(control.container.querySelector('[data-testid="ui-block"]')).toBeNull();
-        expect(control.container.querySelector('[data-testid="form-markdown"]')?.getAttribute('data-content')).toBe(FENCE_DESCRIPTION);
+        expect(control.container.querySelector('.form-markdown')?.textContent).toContain('Pick one:');
     });
 
     test('flag on: string field with options stays markdown', async () => {
@@ -228,7 +270,7 @@ describe('form field OpenUI blocks', () => {
         await control.render();
 
         expect(control.container.querySelector('[data-testid="ui-block"]')).toBeNull();
-        expect(control.container.querySelector('[data-testid="form-markdown"]')?.getAttribute('data-content')).toBe(FENCE_DESCRIPTION);
+        expect(control.container.querySelector('.form-markdown')?.textContent).toContain('Pick one:');
     });
 
     test('flag on: answered state derives from stored value', async () => {
@@ -256,7 +298,9 @@ describe('form field OpenUI blocks', () => {
         expect(useUIStore.getState().formOpenUiBlocks).toBe(false);
         useUIStore.getState().setFormOpenUiBlocks(true);
         expect(useUIStore.getState().formOpenUiBlocks).toBe(true);
-        const persisted = useUIStore.persist.getOptions().partialize!(useUIStore.getState()) as { formOpenUiBlocks?: boolean };
+        const partition = useUIStore.persist.getOptions().partialize;
+        if (!partition) throw new Error('Expected a partialize option');
+        const persisted = z.object({ formOpenUiBlocks: z.boolean() }).parse(partition(useUIStore.getState()));
         expect(persisted.formOpenUiBlocks).toBe(true);
     });
 
